@@ -1,0 +1,1178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP="winvm"
+BASE="${WINVM_DIR:-$HOME/.local/share/winvm}"
+INSTANCES="$BASE/instances"
+NETWORK_NAME="winvm-macvlan"
+LAN_NETWORK="winvm-net"
+LAN_CHAIN="WINVM"
+LAN_SUBNET_DEFAULT="172.25.0.0/24"
+LAN_GUEST_IP_DEFAULT="10.55.0.50"
+# 容器 DNS：默认跟随宿主机实际使用的上游 DNS（自动过滤 127.0.0.53 等 stub/回环），
+# 绕开 Docker embedded DNS(127.0.0.11) 在 systemd-resolved/stub 等环境下对外域名
+# 返回 SERVFAIL、导致 dockurr dnsmasq(10.55.0.1) 无法转发的问题。
+# WINVM_DNS="1.1.1.1 8.8.8.8" 可显式覆盖；WINVM_DNS="" 沿用 Docker 默认行为。
+WINVM_DNS_FALLBACK="223.5.5.5 119.29.29.29"
+MASTER_DIR="${WINVM_MASTER:-$BASE/master}"
+
+log(){ printf '%s\n' "$*"; }
+err(){ printf '%s\n' "$*" >&2; }
+
+usage() {
+cat <<EOF
+Usage: $APP <command> [options]
+
+Commands:
+  create <name> [--nat|--bridge|--lan]   Create/configure a VM instance
+  snapshot <name>            把已安装实例固化为黄金镜像（实例需停止）
+  clone <name>               从黄金镜像秒建新实例（机器全新 MAC，跳过安装）
+  master                     查看黄金镜像信息
+  list                       List instances
+  launch <name> [--clean] [--keep-alive] [--nat|--bridge|--lan] [--user <user[:password]>] [--password <password>]
+                             启动并 RDP 登录；--user 可写成 user:password，单给 user 时交互式输入密码
+                             也支持位置参数：launch <name> [user[:password]] 或 launch <name> [user]
+  add-user <instance> <user>[:password] [--password <password>] [--admin] [--as <admin[:password]>]
+                             在已运行实例内创建普通用户（默认 Users 组），--admin 则同时加入 Administrators
+                             不进桌面，宿主机侧通过 RDP RemoteApp 执行 net user；实例未运行时自动启动
+                             新用户密码未给则交互式输入（不回显）；管理员默认取实例 meta.env 的 USER/PASS
+                             例：winvm add-user win1 alice:Secret123
+                                 winvm add-user win1 bob --admin --as admin:AdminPass
+                                 winvm add-user win1 charlie   # 交互式输入密码
+  stop <name>
+  status <name>
+  remove <name>
+  set-mode <name> <nat|bridge|lan>
+  rules                      重新应用所有 lan 实例的转发规则（重启/换租约后）
+  help
+
+Modes:
+  nat     仅本机可用（127.0.0.1 上映射 8006/3389）
+  bridge  macvlan：Windows 直接向局域网路由器 DHCP 要 IP（IP 不可预知，需扫描发现）
+  lan     每实例一个专属 DHCP 前置网关（宿主机 macvlan 接口，稳定 MAC 续租同一 IP），
+          前置 IP 的所有端口 1:1 转发进该实例的 Windows；可同时运行多个实例，互不影响
+
+Launch credentials:
+  默认使用实例 meta.env 中的 USER/PASS；命令行显式指定则本次生效（不改 meta）：
+    winvm launch <name> --user admin:Secret123
+    winvm launch <name> --user admin --password Secret123
+    winvm launch <name> -u admin          # 交互式输入密码（不回显）
+    winvm launch <name> admin:Secret123    # 位置参数写法
+    winvm launch <name> admin              # 位置参数 + 交互式密码
+EOF
+}
+
+ensure_dirs() { mkdir -p "$INSTANCES"; }
+
+instance_dir() { printf '%s/%s' "$INSTANCES" "$1"; }
+
+meta_file() { printf '%s/meta.env' "$(instance_dir "$1")"; }
+
+load_meta() {
+  local f; f=$(meta_file "$1")
+  [[ -f $f ]] || { err "Instance not found: $1"; return 1; }
+  # shellcheck disable=SC1090
+  source "$f"
+}
+
+save_meta() {
+  local name="$1"; shift
+  local d; d=$(instance_dir "$name")
+  mkdir -p "$d"
+  cat > "$d/meta.env" <<EOF
+NAME=$name
+RAM=$RAM
+CORES=$CORES
+DISK=$DISK
+USER=$USER
+PASS=$PASS
+TZ=$TZ
+MODE=$MODE
+WEB_PORT=$WEB_PORT
+RDP_PORT=$RDP_PORT
+EOF
+  chmod 600 "$d/meta.env"
+}
+
+next_ports() {
+  local web=8006 rdp=3389
+  for m in "$INSTANCES"/*/meta.env; do
+    [[ -f $m ]] || continue
+    # shellcheck disable=SC1090
+    source "$m"
+    if (( WEB_PORT >= web )); then web=$((WEB_PORT+1)); fi
+    if (( RDP_PORT >= rdp )); then rdp=$((RDP_PORT+1)); fi
+  done
+  WEB_PORT=$web
+  RDP_PORT=$rdp
+}
+
+detect_iface() {
+  ip route show default | awk '/default/ {print $5; exit}'
+}
+
+detect_gw() {
+  ip route show default | awk '/default/ {print $3; exit}'
+}
+
+create_bridge_network() {
+  local iface gw ipcidr subnet prefix iprange
+  iface=$(detect_iface)
+  gw=$(detect_gw)
+  ipcidr=$(ip -o -f inet addr show dev "$iface" | awk '{print $4}' | head -n1)
+  read -r subnet prefix <<< "$(python3 -c "import ipaddress; n=ipaddress.ip_network('$ipcidr', strict=False); print(n.network_address, n.prefixlen)")"
+  if (( prefix <= 28 )); then
+    iprange=$(python3 -c "import ipaddress; n=ipaddress.ip_network('$subnet/$prefix', strict=False); subs=list(n.subnets(new_prefix=28)); print(subs[-1])")
+  else
+    iprange="$subnet/$prefix"
+  fi
+  if docker network inspect "$NETWORK_NAME" >/dev/null 2>&1; then
+    log "Bridge network exists: $NETWORK_NAME"
+    return 0
+  fi
+  log "Creating macvlan bridge network on $iface ($subnet/$prefix)..."
+  docker network create -d macvlan \
+    --subnet="$subnet/$prefix" --gateway="$gw" \
+    --ip-range="$iprange" -o parent="$iface" -o macvlan_mode=bridge \
+    "$NETWORK_NAME"
+}
+
+# ######################################
+# lan 模式：每实例一个 DHCP 前置网关 + 全端口 1:1 转发
+#
+#   LAN ──> 前置IP-N:任意端口（宿主机 macvlan 网关接口，向路由器 DHCP 获取，
+#           实例专属、地址已知；DHCP 池有多少地址就能跑多少实例）
+#             │ ① iptables 按 -d 前置IP-N 精确 1:1 DNAT → 各实例容器
+#             ▼
+#           winvm 容器 172.25.0.10/.11/.12...（docker bridge，IP 固定粘性分配）
+#             │ ② dockurr 内置 QEMU_DNAT catch-all（除 8006/5900 外全部转发）
+#             ▼
+#           Windows 10.55.0.50（容器内 dnsmasq 固定租约）
+#             └─ Windows 里 Docker Desktop 发布的端口随之全部可达
+#
+#   宿主机自身 IP 与服务完全不参与转发，多实例互不影响。
+# ######################################
+
+lan_subnet() {
+  if docker network inspect "$LAN_NETWORK" >/dev/null 2>&1; then
+    docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$LAN_NETWORK"
+    return 0
+  fi
+  local subnet="${WINVM_SUBNET:-}"
+  if [[ -z $subnet ]]; then
+    local used n=25
+    used="$({ docker network ls --format '{{.Name}}' | xargs -r -n1 docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}'; ip -o -4 route; } 2>/dev/null || true)"
+    while (( n <= 31 )) && grep -qE "172\\.$n\\." <<<"$used"; do n=$((n+1)); done
+    if (( n > 31 )); then err "No free 172.x.0.0/24 subnet available"; return 1; fi
+    subnet="172.$n.0.0/24"
+  fi
+  docker network create -d bridge --subnet="$subnet" "$LAN_NETWORK" >/dev/null || return 1
+  log "Created docker network: $LAN_NETWORK ($subnet)" >&2
+  echo "$subnet"
+}
+
+lan_alloc_ctr_ip() {
+  # 在共享 winvm-net 内为实例分配粘性固定 IP（.10-.99），记录进 meta
+  local name="$1" subnet base used ip mine m cur c
+  subnet=$(lan_subnet) || return 1
+  base="${subnet%%/*}"; base="${base%.*}"
+  mine=$(sed -n 's/^CTR_IP=//p' "$(meta_file "$name")" 2>/dev/null || true)
+  if [[ -n $mine ]]; then echo "$mine"; return 0; fi
+  # 运行中的实例沿用其当前 IP，避免重建时漂移
+  cur=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "winvm-$name" 2>/dev/null || true)
+  if [[ -n $cur && "$cur" == "$base."* ]]; then echo "$cur"; return 0; fi
+  used=" "
+  for m in "$INSTANCES"/*/meta.env; do
+    [[ -f $m ]] || continue
+    grep -q '^MODE=lan$' "$m" || continue
+    ip=$(sed -n 's/^CTR_IP=//p' "$m" 2>/dev/null || true)
+    [[ -n $ip ]] && used+=" $ip "
+  done
+  # meta 可能被 save_meta 重写丢失 CTR_IP，再以运行中容器的实际 IP 兜底
+  for c in $(docker ps --format '{{.Names}}' 2>/dev/null | grep '^winvm-' || true); do
+    ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$c" 2>/dev/null || true)
+    [[ -n $ip ]] && used+=" $ip "
+  done
+  local i
+  for (( i=10; i<=99; i++ )); do
+    [[ " $used " != *" $base.$i "* ]] && { echo "$base.$i"; return 0; }
+  done
+  err "No free container IP in $subnet for '$name'"
+  return 1
+}
+
+lan_ifname() {
+  printf 'winvm-%s\n' "${1:0:9}"
+}
+
+lan_mac() {
+  # 由实例名派生的稳定本管 MAC，保证路由器对同一实例始终续租同一 IP
+  printf '02:%s\n' "$(printf '%s' "winvm-gw-$1" | md5sum | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*$/\1:\2:\3:\4:\5/')"
+}
+
+lan_gw_ensure() {
+  # name parent_if -> 前置 IP（DHCP 获取）
+  local name="$1" parent="$2" if mac ip i=0
+  if=$(lan_ifname "$name")
+  mac=$(lan_mac "$name")
+  if ! nmcli -g GENERAL.STATE connection show "winvm-$name" >/dev/null 2>&1; then
+    if ip link show "$if" >/dev/null 2>&1; then sudo ip link del "$if" 2>/dev/null || true; fi
+    log "Creating DHCP front gateway $if on $parent (MAC $mac)..." >&2
+    sudo nmcli con add type macvlan ifname "$if" dev "$parent" mode bridge \
+      con-name "winvm-$name" \
+      802-3-ethernet.cloned-mac-address "$mac" \
+      ipv4.method auto ipv4.never-default yes ipv4.ignore-auto-dns yes \
+      ipv4.route-metric 2048 \
+      ipv6.method disabled \
+      connection.autoconnect yes >/dev/null || return 1
+  fi
+  if ! ip -4 -o addr show dev "$if" 2>/dev/null | grep -q inet; then
+    sudo nmcli con up "winvm-$name" >/dev/null 2>&1 || true
+  fi
+  while (( i < 30 )); do
+    ip=$(ip -4 -o addr show dev "$if" 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+    if [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      printf '%s\n' "$ip"
+      return 0
+    fi
+    printf '.' >&2
+    sleep 2
+    i=$((i+2))
+  done
+  echo >&2
+  err "前置网关 $if 未通过 DHCP 获得地址（30s）。"
+  err "若父接口 $parent 是 Wi-Fi，多数 AP 会丢弃陌生源 MAC 的帧，请改用有线网卡（WINVM_IFACES=enp2s0）。"
+  return 1
+}
+
+lan_rules_apply() {
+  # name front_ip ctr_ip：按前置 IP 精确 1:1 DNAT，规则打上 winvm:<name> 标签
+  local name="$1" front_ip="$2" ctr_ip="$3"
+  lan_rules_legacy_sweep
+  local parent="${WINVM_IFACES:-$(detect_iface)}"
+  local tag="winvm:$name" p jumps=""
+  for p in $parent; do
+    jumps+="iptables -t nat -C PREROUTING -i $p -m addrtype --dst-type LOCAL -j WINVM 2>/dev/null || iptables -t nat -I PREROUTING 1 -i $p -m addrtype --dst-type LOCAL -j WINVM"$'\n'
+  done
+  sudo bash <<EOF
+set -e
+iptables -t nat -N WINVM 2>/dev/null || true
+iptables -t nat -C WINVM -d $front_ip/32 -p tcp -m comment --comment "$tag" -j DNAT --to-destination $ctr_ip 2>/dev/null || iptables -t nat -A WINVM -d $front_ip/32 -p tcp -m comment --comment "$tag" -j DNAT --to-destination $ctr_ip
+iptables -t nat -C WINVM -d $front_ip/32 -p udp -m comment --comment "$tag" -j DNAT --to-destination $ctr_ip 2>/dev/null || iptables -t nat -A WINVM -d $front_ip/32 -p udp -m comment --comment "$tag" -j DNAT --to-destination $ctr_ip
+$jumps
+iptables -C DOCKER-USER -d $ctr_ip/32 -m comment --comment "$tag" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -d $ctr_ip/32 -m comment --comment "$tag" -j ACCEPT
+true
+EOF
+  if [[ ${WINVM_SNAT:-N} =~ ^(Y|y|yes|1)$ ]]; then
+    # 可选：让 Windows 主动外出的流量也以自己的前置 IP 出现
+    local out_if
+    out_if=$(awk '{print $1}' <<<"$parent")
+    sudo iptables -t nat -C POSTROUTING -s "$ctr_ip/32" -o "$out_if" -m comment --comment "$tag" -j SNAT --to-source "$front_ip" 2>/dev/null || \
+      sudo iptables -t nat -I POSTROUTING 1 -s "$ctr_ip/32" -o "$out_if" -m comment --comment "$tag" -j SNAT --to-source "$front_ip"
+  fi
+}
+
+lan_rules_legacy_sweep() {
+  # 清理旧版（宿主机 IP catch-all、无 winvm:<name> 实例标签）的规则
+  sudo bash <<'EOF'
+set +e
+iptables -t nat -S WINVM 2>/dev/null | grep '^-A WINVM ' | grep -v -- '--comment winvm:' | while read -r r; do
+  iptables -t nat -D ${r#-A } 2>/dev/null
+done
+iptables -S DOCKER-USER 2>/dev/null | grep -E -- '--comment winvm( |$)' | while read -r r; do
+  iptables -D ${r#-A } 2>/dev/null
+done
+true
+EOF
+}
+
+lan_rules_reapply_instance() {
+  local name="$1" if fip cip
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "winvm-$name" || return 1
+  if=$(lan_ifname "$name")
+  fip=$(ip -4 -o addr show dev "$if" 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+  if [[ -z $fip ]]; then
+    fip=$(lan_gw_ensure "$name" "${WINVM_IFACES:-$(detect_iface)}") || return 1
+  fi
+  cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "winvm-$name" 2>/dev/null || true)
+  [[ -z $cip ]] && cip=$(sed -n 's/^CTR_IP=//p' "$(meta_file "$name")" 2>/dev/null)
+  [[ -z $fip || -z $cip ]] && return 1
+  lan_rules_apply "$name" "$fip" "$cip"
+  log "$name: $fip:* → $cip"
+}
+
+lan_rules_remove() {
+  # 只删本实例（winvm:<name>）的规则；最后一个实例退场时撤掉跳转与链
+  local name="$1"
+  lan_rules_legacy_sweep
+  sudo bash <<EOF
+set +e
+iptables -t nat -S WINVM 2>/dev/null | grep -F -- '--comment winvm:$name ' | while read -r r; do
+  iptables -t nat -D \${r#-A }
+done
+iptables -t nat -S POSTROUTING 2>/dev/null | grep -F -- '--comment winvm:$name ' | while read -r r; do
+  iptables -t nat -D \${r#-A }
+done
+iptables -S DOCKER-USER 2>/dev/null | grep -F -- '--comment winvm:$name ' | while read -r r; do
+  iptables -D \${r#-A }
+done
+if [ -z "\$(iptables -t nat -S WINVM 2>/dev/null | grep '^-A WINVM ')" ]; then
+  iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- '-j WINVM\$' | while read -r r; do
+    iptables -t nat -D \${r#-A }
+  done
+  iptables -t nat -F WINVM 2>/dev/null
+  iptables -t nat -X WINVM 2>/dev/null
+fi
+true
+EOF
+}
+
+lan_cleanup_gw() {
+  local name="$1" if
+  if=$(lan_ifname "$name")
+  nmcli -g GENERAL.STATE connection show "winvm-$name" >/dev/null 2>&1 && sudo nmcli con delete "winvm-$name" >/dev/null 2>&1 || true
+  ip link show "$if" >/dev/null 2>&1 && sudo ip link del "$if" 2>/dev/null || true
+}
+
+wait_port() {
+  local host="$1" port="$2" tmo="${3:-180}"
+  local deadline=$(( SECONDS + tmo ))
+  while (( SECONDS < deadline )); do
+    if timeout 1 bash -c "echo > /dev/tcp/$host/$port" 2>/dev/null; then
+      echo >&2
+      return 0
+    fi
+    printf '.' >&2
+    sleep 3
+  done
+  echo >&2
+  return 1
+}
+
+winvm_host_dns() {
+  # 解析宿主机实际使用的上游 DNS，过滤回环/stub；输出空格分隔的 IP 列表
+  local out=() ip f
+  for f in /run/systemd/resolve/resolv.conf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf; do
+    [[ -r $f ]] || continue
+    while read -r _ ip _; do
+      [[ $ip =~ ^127\. ]] && continue
+      [[ $ip == "::1" ]] && continue
+      [[ $ip =~ ^[0-9a-fA-F:.]+$ ]] || continue
+      out+=("$ip")
+    done < <(awk '/^nameserver/{print}' "$f")
+    # systemd-resolved 的 resolv.conf 是真实上游；取到就用，避免误用 stub
+    [[ $f == /run/systemd/resolve/resolv.conf && ${#out[@]} -gt 0 ]] && break
+  done
+  if [[ ${#out[@]} -eq 0 ]] && command -v resolvectl >/dev/null 2>&1; then
+    while read -r ip; do
+      ip=${ip%%#*}; ip=${ip// /}
+      [[ $ip =~ ^127\. || $ip == "::1" || -z $ip ]] && continue
+      [[ $ip =~ ^[0-9a-fA-F:.]+$ ]] && out+=("$ip")
+    done < <(resolvectl dns 2>/dev/null | sed 's/^[^:]*: *//' | tr ' ' '\n')
+  fi
+  [[ ${#out[@]} -eq 0 ]] && out=($WINVM_DNS_FALLBACK)
+  printf '%s\n' "${out[@]}" | awk '!seen[$0]++' | xargs
+}
+
+winvm_dns_yaml() {
+  # 输出 compose service 级的 dns: 配置（4 空格缩进）；WINVM_DNS="" 可禁用
+  local raw="${WINVM_DNS-$(winvm_host_dns)}" item
+  raw=${raw//,/ }
+  [[ -z ${raw// /} ]] && return 0
+  printf '    dns:\n'
+  for item in $raw; do
+    [[ -n $item ]] || continue
+    printf '      - "%s"\n' "$item"
+  done
+}
+
+write_compose() {
+  local name="$1" d; d=$(instance_dir "$name")
+  mkdir -p "$d/storage" "$d/shared"
+  load_meta "$name"
+  local compose="$d/compose.yml" dns_block
+  dns_block=$(winvm_dns_yaml)
+  if [[ $MODE == "lan" ]]; then
+    local subnet ctr_ip guest_ip mf
+    subnet=$(lan_subnet) || return 1
+    ctr_ip=$(lan_alloc_ctr_ip "$name") || return 1
+    guest_ip="${WINVM_GUEST_IP:-$LAN_GUEST_IP_DEFAULT}"
+    mf=$(meta_file "$name")
+    if grep -q '^CTR_IP=' "$mf" 2>/dev/null; then
+      sed -i "s/^CTR_IP=.*/CTR_IP=$ctr_ip/" "$mf"
+    else
+      echo "CTR_IP=$ctr_ip" >> "$mf"
+    fi
+    cat > "$compose" <<EOF
+services:
+  windows:
+    image: dockurr/windows
+    container_name: winvm-$name
+${dns_block}
+    environment:
+      VERSION: "11"
+      RAM_SIZE: "$RAM"
+      CPU_CORES: "$CORES"
+      DISK_SIZE: "$DISK"
+      USERNAME: "$USER"
+      PASSWORD: "$PASS"
+      TZ: "$TZ"
+      IP: "$guest_ip"
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+      - /dev/vhost-net
+    device_cgroup_rules:
+      - 'c *:* rwm'
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - $d/storage:/storage
+      - $d/shared:/shared
+    restart: "no"
+    stop_grace_period: 2m
+    networks:
+      default:
+        ipv4_address: $ctr_ip
+networks:
+  default:
+    name: $LAN_NETWORK
+    external: true
+EOF
+  elif [[ $MODE == "bridge" ]]; then
+    create_bridge_network
+    cat > "$compose" <<EOF
+services:
+  windows:
+    image: dockurr/windows
+    container_name: winvm-$name
+${dns_block}
+    environment:
+      VERSION: "11"
+      RAM_SIZE: "$RAM"
+      CPU_CORES: "$CORES"
+      DISK_SIZE: "$DISK"
+      USERNAME: "$USER"
+      PASSWORD: "$PASS"
+      TZ: "$TZ"
+      DHCP: "Y"
+    devices:
+      - /dev/kvm
+      - /dev/vhost-net
+    device_cgroup_rules:
+      - 'c *:* rwm'
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - $d/storage:/storage
+      - $d/shared:/shared
+    restart: "no"
+    stop_grace_period: 2m
+    networks:
+      - $NETWORK_NAME
+networks:
+  $NETWORK_NAME:
+    external: true
+EOF
+  else
+    cat > "$compose" <<EOF
+services:
+  windows:
+    image: dockurr/windows
+    container_name: winvm-$name
+${dns_block}
+    environment:
+      VERSION: "11"
+      RAM_SIZE: "$RAM"
+      CPU_CORES: "$CORES"
+      DISK_SIZE: "$DISK"
+      USERNAME: "$USER"
+      PASSWORD: "$PASS"
+      TZ: "$TZ"
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      - "127.0.0.1:$WEB_PORT:8006"
+      - "127.0.0.1:$RDP_PORT:3389/tcp"
+      - "127.0.0.1:$RDP_PORT:3389/udp"
+    volumes:
+      - $d/storage:/storage
+      - $d/shared:/shared
+    restart: "no"
+    stop_grace_period: 2m
+EOF
+  fi
+}
+
+cmd_create() {
+  ensure_dirs
+  local name="${1:-}"; shift || true
+  [[ -n $name ]] || { err "Name required"; exit 1; }
+  local bridge=false lan=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --bridge) bridge=true ;;
+      --lan) lan=true ;;
+    esac
+    shift
+  done
+  local d; d=$(instance_dir "$name")
+  if [[ -f $d/meta.env ]]; then
+    load_meta "$name"
+    log "Instance exists, reconfiguring..."
+  else
+    RAM="4G"; CORES="2"; DISK="64G"; USER="docker"; PASS="admin"; TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
+    next_ports
+    MODE="nat"
+  fi
+  if $bridge; then MODE="bridge"; fi
+  if $lan; then MODE="lan"; fi
+
+  # Interactive prompts
+  read -rp "RAM (e.g. 4G) [$RAM]: " v; [[ -n $v ]] && RAM=$v
+  read -rp "CPU cores [$CORES]: " v; [[ -n $v ]] && CORES=$v
+  read -rp "Disk (e.g. 64G) [$DISK]: " v; [[ -n $v ]] && DISK=$v
+  read -rp "Username [$USER]: " v; [[ -n $v ]] && USER=$v
+  read -rsp "Password [$PASS]: " v; echo; [[ -n $v ]] && PASS=$v
+  read -rp "Mode (nat/bridge/lan) [$MODE]: " v; [[ -n $v ]] && MODE=$v
+
+  save_meta "$name"
+  write_compose "$name"
+  mkdir -p "$(instance_dir "$name")/storage"
+  if [[ -f /home/ryu/.local/share/winvm/custom.iso ]]; then
+    ln -sf /home/ryu/.local/share/winvm/custom.iso "$(instance_dir "$name")/storage/custom.iso"
+    log "Linked shared Windows ISO (custom.iso) for faster install."
+  fi
+  log "Instance '$name' configured (mode=$MODE)."
+}
+
+cmd_list() {
+  ensure_dirs
+  local found=0
+  for m in "$INSTANCES"/*/meta.env; do
+    [[ -f $m ]] || continue
+    # shellcheck disable=SC1090
+    source "$m"
+    printf '%-15s mode=%-7s ram=%-5s cores=%-2s disk=%-5s\n' "$NAME" "$MODE" "$RAM" "$CORES" "$DISK"
+    found=1
+  done
+  ((found)) || log "No instances."
+}
+
+cmd_launch() {
+  ensure_dirs
+  local name="${1:-}"; shift || true
+  [[ -n $name ]] || { err "Name required"; exit 1; }
+  local clean=false keepalive=false mode_override=""
+  local cli_user="" cli_pass="" cli_pass_set=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --clean) clean=true; shift ;;
+      --keep-alive|-k) keepalive=true; shift ;;
+      --bridge) mode_override="bridge"; shift ;;
+      --lan) mode_override="lan"; shift ;;
+      --nat) mode_override="nat"; shift ;;
+      --user=*)
+        cli_user="${1#--user=}"
+        if [[ $cli_user == *:* ]]; then cli_pass="${cli_user#*:}"; cli_user="${cli_user%%:*}"; cli_pass_set=true; fi
+        shift ;;
+      --user|-u)
+        shift
+        [[ $# -gt 0 ]] || { err "--user 需要参数 <user[:password]>"; exit 1; }
+        cli_user="$1"
+        if [[ $cli_user == *:* ]]; then cli_pass="${cli_user#*:}"; cli_user="${cli_user%%:*}"; cli_pass_set=true; fi
+        shift ;;
+      --password=*)
+        cli_pass="${1#--password=}"
+        cli_pass_set=true
+        shift ;;
+      --password|-p)
+        shift
+        [[ $# -gt 0 ]] || { err "--password 需要参数"; exit 1; }
+        cli_pass="$1"
+        cli_pass_set=true
+        shift ;;
+      --) shift; break ;;
+      -*) err "Unknown option: $1"; usage; exit 1 ;;
+      *)
+        # 位置参数兼容：launch <name> [user[:password]] 或 launch <name> [user]
+        if [[ -z $cli_user ]]; then
+          if [[ $1 == *:* ]]; then cli_user="${1%%:*}"; cli_pass="${1#*:}"; cli_pass_set=true;
+          else cli_user="$1"; fi
+          shift
+        else
+          err "Unexpected argument: $1"; exit 1
+        fi
+        ;;
+    esac
+  done
+  # 仅传 user 时交互式输入密码（不回显）
+  if [[ -n $cli_user && $cli_pass_set == false ]]; then
+    if [[ -t 0 || -t 1 ]]; then
+      read -rsp "Password for $cli_user: " cli_pass; echo >&2
+    else
+      # 非交互终端仍尝试读取（便于管道测试）
+      read -rsp "Password for $cli_user: " cli_pass; echo >&2 || true
+    fi
+    cli_pass_set=true
+  fi
+  if [[ ! -f $(instance_dir "$name")/meta.env ]]; then
+    log "Instance not found, creating with defaults..."
+    cmd_create "$name"
+  fi
+  load_meta "$name"
+  if [[ -n $mode_override ]]; then MODE="$mode_override"; save_meta "$name"; fi
+
+  local d; d=$(instance_dir "$name")
+  local guest_ip=""
+  if $clean; then
+    log "Clean start: wiping storage for '$name'..."
+    rm -rf "$d/storage"
+    mkdir -p "$d/storage"
+    docker rm -f "winvm-$name" >/dev/null 2>&1 || true
+  fi
+
+  write_compose "$name"
+  # 命令行指定的登录凭据仅用于本次 RDP，不改写容器环境与 meta.env
+  # write_compose 内部会 reload meta 覆盖变量，需重新应用 CLI 覆盖
+  if [[ -n $cli_user ]]; then USER="$cli_user"; fi
+  if $cli_pass_set; then PASS="$cli_pass"; fi
+
+  log "Starting instance '$name'..."
+  docker compose -f "$d/compose.yml" up -d
+
+  # Determine connect info
+  if [[ $MODE == "lan" ]]; then
+    if ! docker ps --filter "name=winvm-$name" --format '{{.Names}}' | grep -qx "winvm-$name"; then
+      log "Container winvm-$name is not running; aborting."
+      log "Check logs: docker logs winvm-$name"
+      return 1
+    fi
+
+    local parent front_ip ctr_ip cip
+    parent="${WINVM_IFACES:-$(detect_iface)}"
+    front_ip=$(lan_gw_ensure "$name" "$parent") || return 1
+    if ! [[ $front_ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      err "前置网关 IP 解析失败: $front_ip"
+      return 1
+    fi
+    cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "winvm-$name" 2>/dev/null || true)
+    ctr_ip=$cip
+    [[ -z $ctr_ip ]] && ctr_ip=$(sed -n 's/^CTR_IP=//p' "$(meta_file "$name")" 2>/dev/null)
+    if [[ -z $ctr_ip ]]; then
+      err "Cannot determine container IP for instance '$name'."
+      return 1
+    fi
+
+    # 本实例专属的 DHCP 前置 IP，全端口 1:1 转发到自己的容器
+    lan_rules_apply "$name" "$front_ip" "$ctr_ip" || log "警告: 规则应用失败（需要 sudo 权限），局域网暂无法访问；本机访问 $ctr_ip 不受影响。"
+    # 清掉旧版规则后，把其他 lan 实例的规则也切到新格式
+    local m other
+    for m in "$INSTANCES"/*/meta.env; do
+      [[ -f $m ]] || continue
+      grep -q '^MODE=lan$' "$m" || continue
+      other=$(sed -n 's/^NAME=//p' "$m")
+      [[ $other == "$name" ]] && continue
+      lan_rules_reapply_instance "$other" || true
+    done
+    log "lan 模式已启用（实例 $name）"
+    log "  前置 IP:     $front_ip:*  → $ctr_ip → Windows（实例专属，全端口）"
+    log "  本机访问:    RDP $ctr_ip:3389   Web http://$ctr_ip:8006"
+    log "  局域网访问:  RDP $front_ip:3389  Web http://$front_ip:8006"
+    log "  规则查看:    sudo iptables -t nat -S WINVM | grep -- '--comment winvm:$name'"
+
+    log "等待 Windows 启动（最长 4 分钟，容器退出会提前结束）..."
+    local rdp_ok=false deadline=$(( SECONDS + 240 ))
+    while (( SECONDS < deadline )); do
+      if timeout 1 bash -c "echo > /dev/tcp/$ctr_ip/3389" 2>/dev/null; then
+        rdp_ok=true
+        break
+      fi
+      if ! docker ps --filter "name=winvm-$name" --format '{{.Names}}' | grep -qx "winvm-$name"; then
+        log "Container winvm-$name exited early; last logs:"
+        docker logs --tail 25 "winvm-$name" 2>&1 | sed 's/^/  /'
+        lan_rules_remove "$name"
+        return 1
+      fi
+      printf '.' >&2
+      sleep 3
+    done
+    echo >&2
+    if $rdp_ok; then
+      log "RDP ready: $ctr_ip:3389"
+      KRB5_CONF="$HOME/.config/windows/krb5.conf"
+      mkdir -p "$(dirname "$KRB5_CONF")"
+      [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
+      export KRB5_CONFIG="$KRB5_CONF"
+      xfreerdp3 /u:"$USER" /p:"$PASS" /v:"$ctr_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 || true
+      if ! $keepalive; then
+        docker compose -f "$d/compose.yml" down
+        lan_rules_remove "$name"
+      fi
+    else
+      log "RDP 端口在 240 秒内未就绪（Windows 可能仍在安装/启动）。"
+      log "实例保持运行，转发规则已生效；稍后可直接重连，或用 'winvm stop $name' 停止（会一并清理规则）。"
+    fi
+  elif [[ $MODE == "bridge" ]]; then
+    log "Bridge mode: waiting for Windows to get DHCP lease..."
+    sleep 10
+
+    # Reuse a previously discovered guest IP if it still serves the VM web page.
+    load_meta "$name" 2>/dev/null || true
+    if [[ -n ${RDP_IP:-} ]] && curl -s --max-time 2 "http://$RDP_IP:8006" 2>/dev/null | grep -qi "noVNC\|Windows\|dockurr\|QEMU"; then
+      guest_ip="$RDP_IP"
+      log "Reusing known guest IP: $guest_ip"
+    fi
+
+    local iface shim cip subnet tmp gw gateway_route_added=false
+    iface=$(detect_iface)
+    shim="winvm-shim"
+    gw=$(detect_gw)
+    if ! ip link show "$shim" >/dev/null 2>&1; then
+      log "Creating host macvlan shim on $iface (may prompt for sudo)..."
+      sudo ip link add "$shim" link "$iface" type macvlan mode bridge 2>/dev/null || true
+    fi
+    # A /24 here installs a competing route for the whole physical LAN and
+    # can send the host's default gateway into the macvlan shim. Keep only a
+    # host address on the shim; routes for the guest are added below.
+    sudo ip -4 addr del 10.0.0.254/24 dev "$shim" 2>/dev/null || true
+    sudo ip -4 addr replace 10.0.0.254/32 dev "$shim" 2>/dev/null || true
+    sudo ip link set "$shim" up 2>/dev/null || true
+
+    # Ensure the container is actually running before trying to discover its IP.
+    if ! docker ps --filter "name=winvm-$name" --format '{{.Names}}' | grep -qx "winvm-$name"; then
+      log "Container winvm-$name is not running; aborting."
+      log "Check logs: docker logs winvm-$name"
+      return 1
+    fi
+
+    cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "winvm-$name" 2>/dev/null || true)
+    local prefix
+    prefix=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPPrefixLen}}{{end}}' "winvm-$name" 2>/dev/null || echo 24)
+    subnet=$(python3 -c "import ipaddress; print(ipaddress.ip_network('${cip}/${prefix}', strict=False))" 2>/dev/null || echo "10.0.0.0/24")
+
+    if [[ -z ${guest_ip:-} ]]; then
+      # The guest is behind macvlan and cannot be reached through the parent
+      # interface from the host. Temporarily route the scan through the shim,
+      # while keeping the gateway on the real interface.
+      sudo ip route replace "$subnet" dev "$shim" src 10.0.0.254 2>/dev/null || true
+      if [[ -n $gw ]] && ! ip route show "$gw/32" | grep -q .; then
+        sudo ip route replace "$gw/32" dev "$iface" 2>/dev/null || true
+        gateway_route_added=true
+      fi
+      # Identify the VM by its unique Web VNC (port 8006) page rather than by RDP,
+      # which avoids picking up other RDP-enabled hosts on the LAN.
+      log "Scanning $subnet for the VM web interface (port 8006)..."
+    tmp=$(mktemp)
+    for ip in $(python3 -c "import ipaddress; n=ipaddress.ip_network('$subnet', strict=False); print(' '.join(str(i) for i in n.hosts()))" 2>/dev/null); do
+      ( if timeout 1 bash -c "echo > /dev/tcp/$ip/8006" 2>/dev/null; then
+          if curl -s --max-time 2 "http://$ip:8006" 2>/dev/null | grep -qi "noVNC\|Windows\|dockurr\|QEMU"; then
+            echo "$ip" >> "$tmp"
+          fi
+        fi ) &
+    done
+    wait
+    guest_ip=$(head -n1 "$tmp" 2>/dev/null || true)
+    rm -f "$tmp"
+    sudo ip route del "$subnet" dev "$shim" 2>/dev/null || true
+    if $gateway_route_added; then
+      sudo ip route del "$gw/32" dev "$iface" 2>/dev/null || true
+    fi
+    fi
+
+    # Keep only a route to the discovered Windows guest, never a route for the
+    # entire LAN. This preserves access to 10.0.0.1 and the rest of Wi-Fi.
+    if [[ -n $guest_ip ]]; then
+      sudo ip route replace "$guest_ip/32" dev "$shim" src 10.0.0.254 2>/dev/null || true
+    fi
+
+    # Persist discovered IP for future launches.
+    if [[ -n $guest_ip ]]; then
+      load_meta "$name"
+      RDP_IP="$guest_ip"
+      # append RDP_IP to meta if not present
+      if ! grep -q '^RDP_IP=' "$(meta_file "$name")"; then
+        echo "RDP_IP=$guest_ip" >> "$(meta_file "$name")"
+      else
+        sed -i "s/^RDP_IP=.*/RDP_IP=$guest_ip/" "$(meta_file "$name")"
+      fi
+    fi
+
+    if [[ -z $guest_ip ]]; then
+      log "Could not auto-discover guest RDP IP."
+      log "Container IP: $cip (guest requests its own DHCP IP). Connect with RDP manually once available."
+    else
+      log "Guest RDP IP: $guest_ip"
+      KRB5_CONF="$HOME/.config/windows/krb5.conf"
+      mkdir -p "$(dirname "$KRB5_CONF")"
+      [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
+      export KRB5_CONFIG="$KRB5_CONF"
+      xfreerdp3 /u:"$USER" /p:"$PASS" /v:"$guest_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444
+      if ! $keepalive; then
+        docker compose -f "$d/compose.yml" down
+      fi
+    fi
+  else
+    log "Web: http://127.0.0.1:$WEB_PORT  RDP: 127.0.0.1:$RDP_PORT"
+    # wait a bit
+    sleep 3
+    xdg-open "http://127.0.0.1:$WEB_PORT" >/dev/null 2>&1 || true
+  fi
+
+  # RDP connect for NAT mode
+  if [[ $MODE == "nat" ]]; then
+    KRB5_CONF="$HOME/.config/windows/krb5.conf"
+    mkdir -p "$(dirname "$KRB5_CONF")"
+    [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
+    export KRB5_CONFIG="$KRB5_CONF"
+    xfreerdp3 /u:"$USER" /p:"$PASS" /v:127.0.0.1:$RDP_PORT -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444
+    if ! $keepalive; then
+      docker compose -f "$d/compose.yml" down
+    fi
+  fi
+}
+
+cmd_stop() {
+  local name="${1:-}"; [[ -n $name ]] || { err "Name required"; exit 1; }
+  local d; d=$(instance_dir "$name")
+  [[ -f $d/compose.yml ]] || { err "No compose for $name"; exit 1; }
+  docker compose -f "$d/compose.yml" down
+  if [[ -f $d/meta.env ]] && grep -q '^MODE=lan$' "$d/meta.env"; then
+    # 规则清理失败（如无 sudo 权限）不应影响容器已停止的事实
+    lan_rules_remove "$name" || log "警告: iptables 规则清理失败，稍后用 'winvm rules' 或重新 stop 清理。"
+  fi
+}
+
+cmd_status() {
+  local name="${1:-}"; [[ -n $name ]] || { err "Name required"; exit 1; }
+  local d; d=$(instance_dir "$name")
+  docker ps -a --filter "name=winvm-$name" --format '{{.Names}} {{.Status}}'
+}
+
+cmd_remove() {
+  local name="${1:-}"; [[ -n $name ]] || { err "Name required"; exit 1; }
+  local d; d=$(instance_dir "$name")
+  if [[ -f $d/compose.yml ]]; then
+    docker compose -f "$d/compose.yml" down -v 2>/dev/null || true
+  fi
+  docker rm -f "winvm-$name" >/dev/null 2>&1 || true
+  if [[ -f $d/meta.env ]] && grep -q '^MODE=lan$' "$d/meta.env"; then
+    lan_rules_remove "$name" || log "警告: iptables 规则清理失败，稍后用 'winvm rules' 清理。"
+    lan_cleanup_gw "$name" || true
+  fi
+  rm -rf "$d"
+  # 最后一个 lan 实例退场时回收共享网络
+  local m others=0
+  for m in "$INSTANCES"/*/meta.env; do
+    [[ -f $m ]] || continue
+    grep -q '^MODE=lan$' "$m" 2>/dev/null && others=$((others+1))
+  done
+  if (( others == 0 )); then
+    docker network rm "$LAN_NETWORK" >/dev/null 2>&1 || true
+  fi
+  log "Removed instance '$name'."
+}
+
+cmd_set_mode() {
+  local name="${1:-}" mode="${2:-}"
+  [[ -n $name && -n $mode ]] || { err "Usage: set-mode <name> <nat|bridge|lan>"; exit 1; }
+  case "$mode" in
+    nat|bridge|lan) ;;
+    *) err "Invalid mode: $mode (nat|bridge|lan)"; exit 1 ;;
+  esac
+  load_meta "$name"
+  MODE="$mode"
+  save_meta "$name"
+  write_compose "$name"
+  log "Mode set to $mode for '$name'."
+}
+
+cmd_snapshot() {
+  local name="${1:-}"
+  [[ -n $name ]] || { err "用法: winvm snapshot <name>［把已安装实例固化成黄金镜像］"; exit 1; }
+  local d; d=$(instance_dir "$name")
+  [[ -d $d/storage ]] || { err "实例不存在: $name"; exit 1; }
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "winvm-$name"; then
+    err "实例 $name 正在运行，先执行：winvm stop $name（复制磁盘必须停机）"
+    exit 1
+  fi
+  local src="$d/storage"
+  [[ -f $src/data.img ]] || { err "未找到磁盘: $src/data.img（实例可能从未完成安装）"; exit 1; }
+  [[ -f $src/windows.boot ]] || { err "实例未完成安装（缺 windows.boot 标记），不能作为黄金镜像"; exit 1; }
+  log "保存黄金镜像（来自实例 $name）..."
+  mkdir -p "$MASTER_DIR"
+  chmod 700 "$MASTER_DIR"
+  rm -f "$MASTER_DIR/data.img.tmp"
+  cp --reflink=auto "$src/data.img" "$MASTER_DIR/data.img.tmp"
+  local f
+  for f in windows.base windows.ver windows.rom windows.vars windows.boot; do
+    [[ -f $src/$f ]] && cp -f --reflink=auto "$src/$f" "$MASTER_DIR/$f"
+  done
+  mv -f "$MASTER_DIR/data.img.tmp" "$MASTER_DIR/data.img"
+  cat > "$MASTER_DIR/master.env" <<EOF
+SOURCE=$name
+CREATED=$(date -Is)
+BASE=$(cat "$src/windows.base" 2>/dev/null || true)
+VER=$(cat "$src/windows.ver" 2>/dev/null || true)
+SIZE=$(du -h "$MASTER_DIR/data.img" | cut -f1)
+EOF
+  chmod 600 "$MASTER_DIR/master.env"
+  log "黄金镜像已保存到 $MASTER_DIR（不含 MAC，克隆机会获得随机网卡地址）"
+  log "之后：winvm clone <新实例名>"
+}
+
+cmd_clone() {
+  local name="${1:-}"
+  [[ -n $name ]] || { err "用法: winvm clone <name>"; exit 1; }
+  shift || true
+  local mode_flag="lan"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --nat|--bridge|--lan) mode_flag="${1#--}" ;;
+      *) err "Unknown option: $1"; exit 1 ;;
+    esac
+    shift
+  done
+  [[ -f $MASTER_DIR/data.img ]] || { err "尚无黄金镜像，先执行：winvm snapshot <已安装实例>"; exit 1; }
+  local d; d=$(instance_dir "$name")
+  [[ -f $d/meta.env ]] && { err "实例已存在: $name（先 winvm remove $name 或换名）"; exit 1; }
+  ensure_dirs
+  local DISK NOTE="沿用黄金镜像，不可在此修改"
+  RAM="4G"; CORES="2"; USER="docker"; PASS="admin"
+  TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
+  next_ports
+  MODE="$mode_flag"
+  read -rp "RAM (e.g. 4G) [$RAM]: " v; [[ -n $v ]] && RAM=$v
+  read -rp "CPU cores [$CORES]: " v; [[ -n $v ]] && CORES=$v
+  read -rp "Username [$USER]: " v; [[ -n $v ]] && USER=$v
+  read -rsp "Password [$PASS]: " v; echo; [[ -n $v ]] && PASS=$v
+  read -rp "Mode (nat/bridge/lan) [$MODE]: " v; [[ -n $v ]] && MODE=$v
+  save_meta "$name"
+  mkdir -p "$d/storage" "$d/shared"
+  log "克隆黄金镜像 -> $name（reflink，文件为共享 extents）..."
+  rm -f "$d/storage/data.img"
+  cp --reflink=auto "$MASTER_DIR/data.img" "$d/storage/data.img"
+  local f
+  for f in windows.base windows.ver windows.rom windows.vars windows.boot; do
+    [[ -f $MASTER_DIR/$f ]] && cp -a "$MASTER_DIR/$f" "$d/storage/$f"
+  done
+  # 故意不复制 windows.mac：克隆机首次启动会生成全新随机 MAC
+  write_compose "$name"
+  log "实例 $name 已就绪，直接 'winvm launch $name' 开机（跳过下载与安装）"
+}
+
+cmd_master() {
+  if [[ ! -f $MASTER_DIR/data.img ]]; then
+    log "暂无黄金镜像。用法：winvm snapshot <已安装实例>"
+    return 0
+  fi
+  log "黄金镜像: $MASTER_DIR"
+  sed 's/^/  /' "$MASTER_DIR/master.env" 2>/dev/null || true
+  log "克隆：winvm clone <新实例名>"
+}
+
+# —— add-user 方案1：宿主机侧 RDP RemoteApp 执行 net user（不进桌面） ——
+# 解析 RDP 连接目标 host:port，复用 launch 的寻址逻辑
+winvm_rdp_target() {
+  local name="$1"
+  load_meta "$name" >/dev/null 2>&1 || return 1
+  if [[ $MODE == "lan" ]]; then
+    local cip
+    cip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "winvm-$name" 2>/dev/null || true)
+    [[ -z $cip ]] && cip=$(sed -n 's/^CTR_IP=//p' "$(meta_file "$name")" 2>/dev/null || true)
+    [[ -n $cip ]] || return 1
+    printf '%s:3389\n' "$cip"
+    return 0
+  elif [[ $MODE == "nat" ]]; then
+    printf '127.0.0.1:%s\n' "$RDP_PORT"
+    return 0
+  elif [[ $MODE == "bridge" ]]; then
+    # 优先复用已发现的 RDP_IP
+    local gip="${RDP_IP:-}"
+    if [[ -n $gip ]] && timeout 1 bash -c "echo > /dev/tcp/$gip/3389" 2>/dev/null; then
+      printf '%s:3389\n' "$gip"
+      return 0
+    fi
+    # 回退：尝试从 meta 读取或提示
+    gip=$(sed -n 's/^RDP_IP=//p' "$(meta_file "$name")" 2>/dev/null || true)
+    if [[ -n $gip ]]; then printf '%s:3389\n' "$gip"; return 0; fi
+    err "bridge 模式未发现 guest IP，请先 'winvm launch $name' 完成一次 IP 发现，或手动指定"
+    return 1
+  fi
+  return 1
+}
+
+ps_escape() {
+  # PowerShell 单引号转义：' -> ''
+  printf '%s' "$1" | sed "s/'/''/g"
+}
+
+cmd_add_user() {
+  ensure_dirs
+  local instance="${1:-}"; shift || true
+  [[ -n $instance ]] || { err "用法: winvm add-user <instance> <user>[:password] [--password <pass>] [--admin] [--as <admin[:pass]>]"; return 1; }
+  # 新用户解析（支持 user:pass 位置参数）
+  local new_user="" new_pass="" new_pass_set=false is_admin=false
+  local admin_user="" admin_pass="" admin_pass_set=false
+  # 位置参数：第一个非选项即为 new_user[:pass]
+  if [[ $# -gt 0 && $1 != -* ]]; then
+    local raw="$1"; shift
+    if [[ $raw == *:* ]]; then new_user="${raw%%:*}"; new_pass="${raw#*:}"; new_pass_set=true
+    else new_user="$raw"; fi
+  fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --admin) is_admin=true; shift ;;
+      --password=*) new_pass="${1#--password=}"; new_pass_set=true; shift ;;
+      --password|-p) shift; [[ $# -gt 0 ]] || { err "--password 需要参数"; return 1; }; new_pass="$1"; new_pass_set=true; shift ;;
+      --as=*) admin_user="${1#--as=}"; if [[ $admin_user == *:* ]]; then admin_pass="${admin_user#*:}"; admin_user="${admin_user%%:*}"; admin_pass_set=true; fi; shift ;;
+      --as|-A) shift; [[ $# -gt 0 ]] || { err "--as 需要参数 <admin[:password]>"; return 1; }; admin_user="$1"; if [[ $admin_user == *:* ]]; then admin_pass="${admin_user#*:}"; admin_user="${admin_user%%:*}"; admin_pass_set=true; fi; shift ;;
+      --as-pass=*) admin_pass="${1#--as-pass=}"; admin_pass_set=true; shift ;;
+      --as-pass) shift; [[ $# -gt 0 ]] || { err "--as-pass 需要参数"; return 1; }; admin_pass="$1"; admin_pass_set=true; shift ;;
+      --) shift; break ;;
+      -*) err "Unknown option: $1"; usage; return 1 ;;
+      *)
+        # 允许第二位置参数作为密码（兼容 user pass 分开写）
+        if [[ -z $new_user ]]; then
+          if [[ $1 == *:* ]]; then new_user="${1%%:*}"; new_pass="${1#*:}"; new_pass_set=true
+          else new_user="$1"; fi
+          shift
+        elif ! $new_pass_set; then
+          new_pass="$1"; new_pass_set=true; shift
+        else
+          err "Unexpected argument: $1"; return 1
+        fi
+        ;;
+    esac
+  done
+  [[ -n $new_user ]] || { err "新用户名必填"; err "例: winvm add-user $instance alice:Secret123  或  winvm add-user $instance alice --password Secret123"; return 1; }
+  # 新用户密码未给则交互式输入（不回显）
+  if ! $new_pass_set; then
+    read -rsp "Password for new user $new_user: " new_pass; echo >&2
+    new_pass_set=true
+    [[ -n $new_pass ]] || { err "密码不能为空"; return 1; }
+  fi
+  # 管理员凭据：默认取实例 meta 的 USER/PASS
+  load_meta "$instance" || return 1
+  local def_admin_user="$USER" def_admin_pass="$PASS"
+  if [[ -z $admin_user ]]; then admin_user="$def_admin_user"; fi
+  if ! $admin_pass_set; then
+    if [[ $admin_user == "$def_admin_user" ]]; then admin_pass="$def_admin_pass"; admin_pass_set=true
+    else
+      # 指定了其他管理员但没给密码，交互式输入
+      read -rsp "Password for admin $admin_user: " admin_pass; echo >&2
+      admin_pass_set=true
+    fi
+  fi
+  [[ -n $admin_user && -n $admin_pass ]] || { err "管理员凭据不完整"; return 1; }
+  # 基本校验：用户名不能含 Windows 非法字符 \/:*?"<>|
+  if printf '%s' "$new_user" | grep -q '[\\/:*?"<>|]'; then err "用户名包含非法字符: $new_user"; return 1; fi
+  # 确保实例运行中，未运行则自动启动（不阻塞桌面）
+  local d; d=$(instance_dir "$instance")
+  [[ -f $d/compose.yml ]] || write_compose "$instance" || return 1
+  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "winvm-$instance"; then
+    log "实例 $instance 未运行，正在启动容器..."
+    docker compose -f "$d/compose.yml" up -d || return 1
+    # lan 模式需确保转发规则
+    if [[ $MODE == "lan" ]]; then
+      local parent front_ip ctr_ip
+      parent="${WINVM_IFACES:-$(detect_iface)}"
+      front_ip=$(lan_gw_ensure "$instance" "$parent") 2>/dev/null || true
+      ctr_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "winvm-$instance" 2>/dev/null || sed -n 's/^CTR_IP=//p' "$(meta_file "$instance")" 2>/dev/null || true)
+      if [[ -n $front_ip && -n $ctr_ip ]]; then lan_rules_apply "$instance" "$front_ip" "$ctr_ip" 2>/dev/null || true; fi
+    fi
+  fi
+  local target; target=$(winvm_rdp_target "$instance") || return 1
+  local host="${target%%:*}" port="${target##*:}"
+  log "等待 RDP $host:$port 就绪..."
+  if ! wait_port "$host" "$port" 120; then
+    err "RDP $host:$port 120s 内未就绪，Windows 可能仍在启动"
+    return 1
+  fi
+  command -v xfreerdp3 >/dev/null 2>&1 || { err "未找到 xfreerdp3，请先安装 freerdp"; return 1; }
+  local esc_user esc_pass esc_admin
+  esc_user=$(ps_escape "$new_user")
+  esc_pass=$(ps_escape "$new_pass")
+  # PowerShell 创建普通用户脚本：New-LocalUser + Users 组，--admin 则再加 Administrators
+  local ps_cmd
+  ps_cmd="\$ErrorActionPreference='Stop'; \$p=ConvertTo-SecureString '$esc_pass' -AsPlainText -Force; try { New-LocalUser -Name '$esc_user' -Password \$p -FullName '$esc_user' -Description 'Created by winvm add-user' -PasswordNeverExpires -AccountNeverExpires -ErrorAction Stop | Out-Null } catch { if (\$_.Exception.Message -notmatch 'already exists') { Write-Error \$_.Exception.Message; exit 1 } else { Write-Host 'User already exists, updating password'; try { Set-LocalUser -Name '$esc_user' -Password \$p -ErrorAction Stop } catch { net user '$esc_user' '$esc_pass' | Out-Null } } }; try { Add-LocalGroupMember -Group 'Users' -Member '$esc_user' -ErrorAction SilentlyContinue } catch {}; if ('$is_admin' -eq 'true') { try { Add-LocalGroupMember -Group 'Administrators' -Member '$esc_user' -ErrorAction SilentlyContinue } catch {} } else { try { Remove-LocalGroupMember -Group 'Administrators' -Member '$esc_user' -ErrorAction SilentlyContinue } catch {} }; Write-Host \"WINVM_ADD_USER_OK:$esc_user\""
+  # 用 RemoteApp 执行 powershell，避免拉起完整桌面
+  log "以 $admin_user 身份在 $instance ($host:$port) 创建用户 $new_user $( $is_admin && echo '[admin]' || echo '[普通用户]')..."
+  local tmp_log
+  tmp_log=$(mktemp)
+  set +e
+  timeout 60 xfreerdp3 \
+    /u:"$admin_user" /p:"$admin_pass" /v:"$host:$port" \
+    /cert:ignore /sec:tls /timeout:15000 \
+    /app:"powershell.exe" /app-cmd:"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $ps_cmd" \
+    /disp /dynamic-resolution -grab-keyboard 2>"$tmp_log" | cat >"$tmp_log" 2>&1
+  local rc=$?
+  set -e
+  if grep -q "WINVM_ADD_USER_OK" "$tmp_log" 2>/dev/null; then
+    log "用户 $new_user 创建成功（$instance）"
+    rm -f "$tmp_log"
+    return 0
+  fi
+  # RemoteApp 可能被 Home 版拒绝，回退尝试 net rpc 方案
+  if grep -qi "RemoteApp.*not.*allowed\|RAIL.*disabled\|not support" "$tmp_log" 2>/dev/null; then
+    log "RemoteApp 不可用，尝试 net rpc 回退..."
+    if command -v net >/dev/null 2>&1; then
+      set +e
+      printf '%s' "$admin_pass" | net rpc user add "$new_user" "$new_pass" -U "$admin_user%$admin_pass" -S "$host" -I "$host" 2>&1 | tee -a "$tmp_log"
+      local rpc_rc=${PIPESTATUS[0]}
+      if [[ $rpc_rc -eq 0 ]]; then
+        net rpc group addmem "Users" "$new_user" -U "$admin_user%$admin_pass" -S "$host" -I "$host" 2>&1 | tee -a "$tmp_log" || true
+        $is_admin && net rpc group addmem "Administrators" "$new_user" -U "$admin_user%$admin_pass" -S "$host" -I "$host" 2>&1 | tee -a "$tmp_log" || true
+        log "用户 $new_user 通过 net rpc 创建成功"
+        rm -f "$tmp_log"
+        return 0
+      fi
+      set -e
+    fi
+  fi
+  err "创建用户失败，xfreerdp 输出："
+  sed 's/^/  /' "$tmp_log" >&2 || true
+  rm -f "$tmp_log"
+  return 1
+}
+
+cmd_rules() {
+  # 重启 / DHCP 换租约 / docker 重启后，恢复所有 lan 实例的转发规则
+  ensure_dirs
+  lan_rules_legacy_sweep
+  local m name n=0
+  for m in "$INSTANCES"/*/meta.env; do
+    [[ -f $m ]] || continue
+    grep -q '^MODE=lan$' "$m" || continue
+    name=$(sed -n 's/^NAME=//p' "$m")
+    if lan_rules_reapply_instance "$name"; then
+      n=$((n+1))
+    else
+      log "skip $name（前置 IP 或容器 IP 未就绪）"
+    fi
+  done
+  log "Re-applied lan rules for $n instance(s)."
+}
+
+# main
+ensure_dirs
+case "${1:-help}" in
+  create) shift; cmd_create "$@" ;;
+  list) cmd_list ;;
+  launch) shift; cmd_launch "$@" ;;
+  add-user) shift; cmd_add_user "$@" ;;
+  user-add) shift; cmd_add_user "$@" ;;
+  stop) shift; cmd_stop "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  remove) shift; cmd_remove "$@" ;;
+  set-mode) shift; cmd_set_mode "$@" ;;
+  snapshot) shift; cmd_snapshot "$@" ;;
+  clone) shift; cmd_clone "$@" ;;
+  master) cmd_master ;;
+  rules) cmd_rules ;;
+  help|--help|-h|"") usage ;;
+  *) err "Unknown command: $1"; usage; exit 1 ;;
+esac
