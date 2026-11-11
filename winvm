@@ -15,6 +15,20 @@ LAN_GUEST_IP_DEFAULT="10.55.0.50"
 # WINVM_DNS="1.1.1.1 8.8.8.8" 可显式覆盖；WINVM_DNS="" 沿用 Docker 默认行为。
 WINVM_DNS_FALLBACK="223.5.5.5 119.29.29.29"
 MASTER_DIR="${WINVM_MASTER:-$BASE/master}"
+# RDP 心跳保活：默认开启，避免空闲 Broken pipe 导致断开
+# WINVM_HEARTBEAT=0 可关闭；WINVM_RDP_ARGS 可追加额外 xfreerdp 参数
+WINVM_HEARTBEAT="${WINVM_HEARTBEAT:-1}"
+WINVM_RDP_ARGS="${WINVM_RDP_ARGS:-}"
+
+winvm_rdp_heartbeat_args() {
+  if [[ "${WINVM_HEARTBEAT}" == "0" || "${WINVM_HEARTBEAT,,}" == "false" || "${WINVM_HEARTBEAT,,}" == "no" ]]; then
+    return 0
+  fi
+  printf '%s' "+heartbeat +auto-reconnect /auto-reconnect-max-retries:20 /network:auto"
+  if [[ -n "${WINVM_RDP_ARGS}" ]]; then
+    printf ' %s' "${WINVM_RDP_ARGS}"
+  fi
+}
 
 log(){ printf '%s\n' "$*"; }
 err(){ printf '%s\n' "$*" >&2; }
@@ -707,7 +721,8 @@ cmd_launch() {
       mkdir -p "$(dirname "$KRB5_CONF")"
       [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
       export KRB5_CONFIG="$KRB5_CONF"
-      xfreerdp3 /u:"$USER" /p:"$PASS" /v:"$ctr_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 || true
+      # shellcheck disable=SC2046
+      xfreerdp3 /u:"$USER" /p:"$PASS" /v:"$ctr_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args) || true
       if ! $keepalive; then
         docker compose -f "$d/compose.yml" down
         lan_rules_remove "$name"
@@ -810,7 +825,8 @@ cmd_launch() {
       mkdir -p "$(dirname "$KRB5_CONF")"
       [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
       export KRB5_CONFIG="$KRB5_CONF"
-      xfreerdp3 /u:"$USER" /p:"$PASS" /v:"$guest_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444
+      # shellcheck disable=SC2046
+      xfreerdp3 /u:"$USER" /p:"$PASS" /v:"$guest_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
       if ! $keepalive; then
         docker compose -f "$d/compose.yml" down
       fi
@@ -828,7 +844,8 @@ cmd_launch() {
     mkdir -p "$(dirname "$KRB5_CONF")"
     [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
     export KRB5_CONFIG="$KRB5_CONF"
-    xfreerdp3 /u:"$USER" /p:"$PASS" /v:127.0.0.1:$RDP_PORT -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444
+    # shellcheck disable=SC2046
+    xfreerdp3 /u:"$USER" /p:"$PASS" /v:127.0.0.1:$RDP_PORT -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
     if ! $keepalive; then
       docker compose -f "$d/compose.yml" down
     fi
