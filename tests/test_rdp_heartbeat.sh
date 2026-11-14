@@ -70,7 +70,7 @@ else
   bad "禁用时应为空，got '$out'"
 fi
 
-info "7/7 三处 xfreerdp 调用均已注入心跳参数"
+info "7/7 三处 sdl-freerdp 调用均已注入心跳参数"
 cnt=$(grep -c 'winvm_rdp_heartbeat_args' "$WINVM" || true)
 # 期望 1 定义 + 3 调用 = 4 命中；仅调用应为 3
 calls=$(grep -c '\$(winvm_rdp_heartbeat_args)' "$WINVM" || true)
@@ -80,13 +80,13 @@ else
   bad "注入调用数异常: expected 3, got $calls (total grep=$cnt)"
 fi
 
-# 额外检查：确保旧的裸 xfreerdp 调用不存在（无心跳）
-plain=$(grep 'xfreerdp3 /u:' "$WINVM" | grep -v 'winvm_rdp_heartbeat_args' | wc -l || true)
+# 额外检查：确保旧的裸 sdl-freerdp 调用不存在（无心跳）
+plain=$(grep 'sdl-freerdp3 /u:' "$WINVM" | grep -v 'winvm_rdp_heartbeat_args' | wc -l || true)
 if (( plain == 0 )); then
-  ok "无遗漏的裸 xfreerdp 调用"
+  ok "无遗漏的裸 sdl-freerdp 调用"
 else
-  bad "仍有 $plain 处裸 xfreerdp 未注入心跳"
-  grep 'xfreerdp3 /u:' "$WINVM" | grep -v 'winvm_rdp_heartbeat_args' || true
+  bad "仍有 $plain 处裸 sdl-freerdp 未注入心跳"
+  grep 'sdl-freerdp3 /u:' "$WINVM" | grep -v 'winvm_rdp_heartbeat_args' || true
 fi
 
 # 检查函数定义存在

@@ -16,7 +16,7 @@ LAN_GUEST_IP_DEFAULT="10.55.0.50"
 WINVM_DNS_FALLBACK="223.5.5.5 119.29.29.29"
 MASTER_DIR="${WINVM_MASTER:-$BASE/master}"
 # RDP 心跳保活：默认开启，避免空闲 Broken pipe 导致断开
-# WINVM_HEARTBEAT=0 可关闭；WINVM_RDP_ARGS 可追加额外 xfreerdp 参数
+# WINVM_HEARTBEAT=0 可关闭；WINVM_RDP_ARGS 可追加额外 sdl-freerdp3 参数
 WINVM_HEARTBEAT="${WINVM_HEARTBEAT:-1}"
 WINVM_RDP_ARGS="${WINVM_RDP_ARGS:-}"
 
@@ -76,7 +76,21 @@ Launch credentials:
 EOF
 }
 
-ensure_dirs() { mkdir -p "$INSTANCES"; }
+winvm_btrfs_nocow_dir() {
+  local dir="$1"
+  mkdir -p "$dir"
+  if ! stat -f -c %T "$dir" 2>/dev/null | grep -qi btrfs; then return 0; fi
+  if ! lsattr -d "$dir" 2>/dev/null | grep -q "C"; then
+    chattr +C "$dir" 2>/dev/null || sudo -n chattr +C "$dir" 2>/dev/null || true
+  fi
+  btrfs property set "$dir" compression none 2>/dev/null || sudo -n btrfs property set "$dir" compression none 2>/dev/null || true
+}
+
+ensure_dirs() {
+  mkdir -p "$INSTANCES"
+  winvm_btrfs_nocow_dir "$INSTANCES" 2>/dev/null || true
+  winvm_btrfs_nocow_dir "$BASE" 2>/dev/null || true
+}
 
 instance_dir() { printf '%s/%s' "$INSTANCES" "$1"; }
 
@@ -402,7 +416,11 @@ winvm_dns_yaml() {
 
 write_compose() {
   local name="$1" d; d=$(instance_dir "$name")
+  winvm_btrfs_nocow_dir "$d/storage" 2>/dev/null || true
+  winvm_btrfs_nocow_dir "$d/shared" 2>/dev/null || true
   mkdir -p "$d/storage" "$d/shared"
+  # 兜底：若目录已存在且未 nocow，尝试补设（对已有 data.img 无效，但保证后续文件 nocow）
+  winvm_btrfs_nocow_dir "$d/storage" 2>/dev/null || true
   load_meta "$name"
   local compose="$d/compose.yml" dns_block
   dns_block=$(winvm_dns_yaml)
@@ -555,10 +573,20 @@ cmd_create() {
 
   save_meta "$name"
   write_compose "$name"
+  winvm_btrfs_nocow_dir "$(instance_dir "$name")/storage" 2>/dev/null || true
   mkdir -p "$(instance_dir "$name")/storage"
   if [[ -f /home/ryu/.local/share/winvm/custom.iso ]]; then
     ln -sf /home/ryu/.local/share/winvm/custom.iso "$(instance_dir "$name")/storage/custom.iso"
     log "Linked shared Windows ISO (custom.iso) for faster install."
+  fi
+  # 已存在 data.img 若未 nocow，提示高可用风险（对现有文件 +C 无效）
+  local _sd _img
+  _sd="$(instance_dir "$name")/storage"
+  _img="$_sd/data.img"
+  if [[ -f "$_img" ]] && stat -f -c %T "$_sd" 2>/dev/null | grep -qi btrfs; then
+    if ! lsattr "$_img" 2>/dev/null | grep -q "C"; then
+      log "警告: $_img 未 nocow（BTRFS COW 会导致镜像不稳定），建议 winvm remove $name 后重建（新盘会自动 nocow）"
+    fi
   fi
   log "Instance '$name' configured (mode=$MODE)."
 }
@@ -722,7 +750,7 @@ cmd_launch() {
       [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
       export KRB5_CONFIG="$KRB5_CONF"
       # shellcheck disable=SC2046
-      xfreerdp3 /u:"$USER" /p:"$PASS" /v:"$ctr_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args) || true
+      sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:"$ctr_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args) || true
       if ! $keepalive; then
         docker compose -f "$d/compose.yml" down
         lan_rules_remove "$name"
@@ -826,7 +854,7 @@ cmd_launch() {
       [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
       export KRB5_CONFIG="$KRB5_CONF"
       # shellcheck disable=SC2046
-      xfreerdp3 /u:"$USER" /p:"$PASS" /v:"$guest_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
+      sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:"$guest_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
       if ! $keepalive; then
         docker compose -f "$d/compose.yml" down
       fi
@@ -845,7 +873,7 @@ cmd_launch() {
     [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
     export KRB5_CONFIG="$KRB5_CONF"
     # shellcheck disable=SC2046
-    xfreerdp3 /u:"$USER" /p:"$PASS" /v:127.0.0.1:$RDP_PORT -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
+    sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:127.0.0.1:$RDP_PORT -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
     if ! $keepalive; then
       docker compose -f "$d/compose.yml" down
     fi
@@ -920,6 +948,7 @@ cmd_snapshot() {
   [[ -f $src/data.img ]] || { err "未找到磁盘: $src/data.img（实例可能从未完成安装）"; exit 1; }
   [[ -f $src/windows.boot ]] || { err "实例未完成安装（缺 windows.boot 标记），不能作为黄金镜像"; exit 1; }
   log "保存黄金镜像（来自实例 $name）..."
+  winvm_btrfs_nocow_dir "$MASTER_DIR" 2>/dev/null || true
   mkdir -p "$MASTER_DIR"
   chmod 700 "$MASTER_DIR"
   rm -f "$MASTER_DIR/data.img.tmp"
@@ -929,12 +958,17 @@ cmd_snapshot() {
     [[ -f $src/$f ]] && cp -f --reflink=auto "$src/$f" "$MASTER_DIR/$f"
   done
   mv -f "$MASTER_DIR/data.img.tmp" "$MASTER_DIR/data.img"
+  # 记录源实例的登录凭据，供 clone 继承（clone 镜像已含账号，不可再配置）
+  load_meta "$name" 2>/dev/null || true
+  local m_user="${USER:-docker}" m_pass="${PASS:-passwd}"
   cat > "$MASTER_DIR/master.env" <<EOF
 SOURCE=$name
 CREATED=$(date -Is)
 BASE=$(cat "$src/windows.base" 2>/dev/null || true)
 VER=$(cat "$src/windows.ver" 2>/dev/null || true)
 SIZE=$(du -h "$MASTER_DIR/data.img" | cut -f1)
+MASTER_USER=$m_user
+MASTER_PASS=$m_pass
 EOF
   chmod 600 "$MASTER_DIR/master.env"
   log "黄金镜像已保存到 $MASTER_DIR（不含 MAC，克隆机会获得随机网卡地址）"
@@ -957,20 +991,40 @@ cmd_clone() {
   local d; d=$(instance_dir "$name")
   [[ -f $d/meta.env ]] && { err "实例已存在: $name（先 winvm remove $name 或换名）"; exit 1; }
   ensure_dirs
-  local DISK NOTE="沿用黄金镜像，不可在此修改"
-  RAM="4G"; CORES="2"; USER="docker"; PASS="admin"
+  # 克隆镜像已含 Windows 账号，USERNAME/PASSWORD/DISK 不可再配置（改了也不生效）
+  # 仅 RAM/CORES/MODE 为宿主机侧 QEMU 参数，可配置
+  local DISK
+  RAM="4G"; CORES="2"
   TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
+  # 继承黄金镜像的登录凭据
+  USER=$(sed -n 's/^MASTER_USER=//p' "$MASTER_DIR/master.env" 2>/dev/null || true)
+  PASS=$(sed -n 's/^MASTER_PASS=//p' "$MASTER_DIR/master.env" 2>/dev/null || true)
+  if [[ -z $USER || -z $PASS ]]; then
+    # 兼容旧版 master.env：回退到源实例 meta
+    local src_name
+    src_name=$(sed -n 's/^SOURCE=//p' "$MASTER_DIR/master.env" 2>/dev/null || true)
+    if [[ -n $src_name && -f $INSTANCES/$src_name/meta.env ]]; then
+      USER=$(sed -n 's/^USER=//p' "$INSTANCES/$src_name/meta.env" 2>/dev/null || true)
+      PASS=$(sed -n 's/^PASS=//p' "$INSTANCES/$src_name/meta.env" 2>/dev/null || true)
+    fi
+  fi
+  [[ -n $USER ]] || USER="docker"
+  [[ -n $PASS ]] || PASS="passwd"
+  DISK=$(sed -n 's/^DISK=//p' "$INSTANCES/$(sed -n 's/^SOURCE=//p' "$MASTER_DIR/master.env" 2>/dev/null)/meta.env" 2>/dev/null || echo "64G")
+  [[ -n $DISK ]] || DISK="64G"
   next_ports
   MODE="$mode_flag"
+  log "黄金镜像账号: $USER（clone 后沿用，需新账号请用 'winvm add-user $name <user>'）"
   read -rp "RAM (e.g. 4G) [$RAM]: " v; [[ -n $v ]] && RAM=$v
   read -rp "CPU cores [$CORES]: " v; [[ -n $v ]] && CORES=$v
-  read -rp "Username [$USER]: " v; [[ -n $v ]] && USER=$v
-  read -rsp "Password [$PASS]: " v; echo; [[ -n $v ]] && PASS=$v
   read -rp "Mode (nat/bridge/lan) [$MODE]: " v; [[ -n $v ]] && MODE=$v
   save_meta "$name"
+  winvm_btrfs_nocow_dir "$d/storage" 2>/dev/null || true
+  winvm_btrfs_nocow_dir "$d/shared" 2>/dev/null || true
   mkdir -p "$d/storage" "$d/shared"
   log "克隆黄金镜像 -> $name（reflink，文件为共享 extents）..."
   rm -f "$d/storage/data.img"
+  # nocow 目录下 reflink 仍有效，但若 MASTER 亦为 nocow 则更稳定
   cp --reflink=auto "$MASTER_DIR/data.img" "$d/storage/data.img"
   local f
   for f in windows.base windows.ver windows.rom windows.vars windows.boot; do
@@ -978,7 +1032,8 @@ cmd_clone() {
   done
   # 故意不复制 windows.mac：克隆机首次启动会生成全新随机 MAC
   write_compose "$name"
-  log "实例 $name 已就绪，直接 'winvm launch $name' 开机（跳过下载与安装）"
+  log "实例 $name 已就绪，直接 'winvm launch $name' 开机（跳过下载与安装，账号 $USER）"
+  log "  如需新账号: winvm add-user $name <user>[:password] [--admin]"
 }
 
 cmd_master() {
@@ -1109,7 +1164,7 @@ cmd_add_user() {
     err "RDP $host:$port 120s 内未就绪，Windows 可能仍在启动"
     return 1
   fi
-  command -v xfreerdp3 >/dev/null 2>&1 || { err "未找到 xfreerdp3，请先安装 freerdp"; return 1; }
+  command -v sdl-freerdp3 >/dev/null 2>&1 || { err "未找到 sdl-freerdp3，请先安装 freerdp"; return 1; }
   local esc_user esc_pass esc_admin
   esc_user=$(ps_escape "$new_user")
   esc_pass=$(ps_escape "$new_pass")
@@ -1121,7 +1176,7 @@ cmd_add_user() {
   local tmp_log
   tmp_log=$(mktemp)
   set +e
-  timeout 60 xfreerdp3 \
+  timeout 60 sdl-freerdp3 \
     /u:"$admin_user" /p:"$admin_pass" /v:"$host:$port" \
     /cert:ignore /sec:tls /timeout:15000 \
     /app:"powershell.exe" /app-cmd:"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $ps_cmd" \
@@ -1150,7 +1205,7 @@ cmd_add_user() {
       set -e
     fi
   fi
-  err "创建用户失败，xfreerdp 输出："
+  err "创建用户失败，sdl-freerdp3 输出："
   sed 's/^/  /' "$tmp_log" >&2 || true
   rm -f "$tmp_log"
   return 1
