@@ -1,0 +1,128 @@
+#compdef winvm
+# zsh completion for winvm
+# Install (fpath):
+#   sudo cp completions/_winvm /usr/share/zsh/site-functions/_winvm
+#   or: mkdir -p ~/.zsh/completions && cp completions/_winvm ~/.zsh/completions/_winvm
+#       then add to ~/.zshrc: fpath=(~/.zsh/completions $fpath); autoload -Uz compinit && compinit
+# Eval (no fpath):
+#   eval "$(winvm completion zsh)"  # or: source <(winvm completion zsh)
+
+_winvm_instances() {
+    local base="${WINVM_DIR:-$HOME/.local/share/winvm}/instances"
+    if [[ -d "$base" ]]; then
+        local f
+        for f in "$base"/*/meta.env; do
+            [[ -f "$f" ]] || continue
+            echo "$(basename "$(dirname "$f")")"
+        done
+    fi
+}
+
+_winvm() {
+    local -a cmds
+    cmds=(
+        'create:创建/配置虚拟机'
+        'snapshot:固化黄金镜像'
+        'clone:从黄金镜像克隆'
+        'master:查看黄金镜像'
+        'list:列出实例'
+        'launch:启动并RDP登录'
+        'add-user:创建用户'
+        'stop:停止实例'
+        'status:查看状态'
+        'remove:删除实例'
+        'set-mode:切换网络模式'
+        'resize:扩容磁盘'
+        'edit:编辑meta.env'
+        'rules:重建lan转发规则'
+        'completion:生成补全脚本'
+        'help:显示帮助'
+    )
+
+    local curcontext="$curcontext" state line
+    typeset -A opt_args
+
+    _arguments -C \
+        '1: :->cmd' \
+        '*:: :->args'
+
+    case $state in
+        cmd)
+            _describe -t commands 'winvm command' cmds
+            ;;
+        args)
+            case $words[1] in
+                create)
+                    _arguments \
+                        '1:instance:->instances' \
+                        '--nat[仅本机]' \
+                        '--bridge[macvlan桥接]' \
+                        '--lan[专属DHCP前置网关]'
+                    ;;
+                snapshot|stop|status|remove)
+                    _arguments '1:instance:($(_winvm_instances))'
+                    ;;
+                clone)
+                    _arguments \
+                        '1:new instance:' \
+                        '--nat[仅本机]' \
+                        '--bridge[macvlan桥接]' \
+                        '--lan[专属DHCP前置网关]'
+                    ;;
+                launch)
+                    _arguments \
+                        '1:instance:($(_winvm_instances))' \
+                        '--clean[清空磁盘重装]' \
+                        '--keep-alive[保持运行]' \
+                        '-k[保持运行]' \
+                        '--nat[覆盖为nat模式]' \
+                        '--bridge[覆盖为bridge模式]' \
+                        '--lan[覆盖为lan模式]' \
+                        '--user=[用户名[:密码]]' \
+                        '-u[用户名]' \
+                        '--password=[密码]' \
+                        '-p[密码]' \
+                        '*:user:'
+                    ;;
+                add-user|user-add)
+                    _arguments \
+                        '1:instance:($(_winvm_instances))' \
+                        '2:user:' \
+                        '--admin[加入Administrators]' \
+                        '--as=[管理员]:' \
+                        '-A[管理员]:' \
+                        '--as-pass=[管理员密码]' \
+                        '--password=[新用户密码]' \
+                        '-p[新用户密码]'
+                    ;;
+                set-mode)
+                    _arguments \
+                        '1:instance:($(_winvm_instances))' \
+                        '2:mode:(nat bridge lan)'
+                    ;;
+                resize)
+                    _arguments \
+                        '1:instance:($(_winvm_instances))' \
+                        '2:size:(32G 64G 96G 128G 192G 256G +32G +64G)'
+                    ;;
+                edit)
+                    _arguments \
+                        '1: :((meta\:编辑meta.env))' \
+                        '2:instance:($(_winvm_instances))'
+                    ;;
+                completion)
+                    _arguments '1:shell:(bash zsh fish)'
+                    ;;
+                list|master|rules|help)
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+# autoload vs eval: autoload 时 funcstack[1]==_winvm 会直接执行；eval 时注册 compdef
+if [[ "${funcstack[1]:-}" == "_winvm" ]]; then
+    _winvm "$@"
+elif (( $+functions[compdef] )); then
+    compdef _winvm winvm
+fi

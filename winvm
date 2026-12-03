@@ -61,6 +61,7 @@ Commands:
                              只支持增大；扩容后还需在 Windows 内扩展分区（diskpart / 磁盘管理）
   edit meta <name>           用 \$EDITOR 编辑实例 meta.env，保存后自动重建 compose.yml
   rules                      重新应用所有 lan 实例的转发规则（重启/换租约后）
+  completion [bash|zsh|fish] 生成 shell 补全脚本
   help
 
 Modes:
@@ -1541,6 +1542,28 @@ cmd_rules() {
   log "Re-applied lan rules for $n instance(s)."
 }
 
+cmd_completion() {
+  local shell="${1:-bash}"
+  local self="${BASH_SOURCE[0]:-$0}"
+  # 解析 symlink（~/.local/bin/winvm -> ~/code/winvm/winvm）
+  self="$(readlink -f "$self" 2>/dev/null || realpath "$self" 2>/dev/null || echo "$self")"
+  local script_dir
+  script_dir="$(cd "$(dirname "$self")" && pwd)"
+  local src=""
+  case "$shell" in
+    bash) src="$script_dir/completions/winvm.bash" ;;
+    zsh) src="$script_dir/completions/_winvm" ;;
+    fish) src="$script_dir/completions/winvm.fish" ;;
+    *) err "Usage: winvm completion [bash|zsh|fish]"; return 1 ;;
+  esac
+  if [[ -f "$src" ]]; then
+    cat "$src"
+  else
+    err "completion file not found: $src"
+    return 1
+  fi
+}
+
 # main
 ensure_dirs
 case "${1:-help}" in
@@ -1559,6 +1582,7 @@ case "${1:-help}" in
   master) cmd_master ;;
   edit) shift; cmd_edit "$@" ;;
   rules) cmd_rules ;;
+  completion) shift; cmd_completion "$@" ;;
   help|--help|-h|"") usage ;;
   *) err "Unknown command: $1"; usage; exit 1 ;;
 esac
