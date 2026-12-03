@@ -19,6 +19,9 @@ MASTER_DIR="${WINVM_MASTER:-$BASE/master}"
 # WINVM_HEARTBEAT=0 可关闭；WINVM_RDP_ARGS 可追加额外 sdl-freerdp3 参数
 WINVM_HEARTBEAT="${WINVM_HEARTBEAT:-1}"
 WINVM_RDP_ARGS="${WINVM_RDP_ARGS:-}"
+# 键盘独占：默认开启，-grab-keyboard 会让 Meta 也进 VM
+# WINVM_GRAB=0 可关闭（Meta 留给宿主机）；命令行 --grab / --no-grab 覆盖环境变量
+WINVM_GRAB="${WINVM_GRAB:-1}"
 
 winvm_rdp_heartbeat_args() {
   if [[ "${WINVM_HEARTBEAT}" == "0" || "${WINVM_HEARTBEAT,,}" == "false" || "${WINVM_HEARTBEAT,,}" == "no" ]]; then
@@ -28,6 +31,16 @@ winvm_rdp_heartbeat_args() {
   if [[ -n "${WINVM_RDP_ARGS}" ]]; then
     printf ' %s' "${WINVM_RDP_ARGS}"
   fi
+}
+
+winvm_grab_args() {
+  local v="${WINVM_GRAB,,}"
+  # sdl-freerdp3: 默认抓键盘(Host丢Meta)；-grab-keyboard 为禁用抓取(Host保留Meta)
+  if [[ "$v" == "0" || "$v" == "false" || "$v" == "no" || "$v" == "off" ]]; then
+    printf '%s' "-grab-keyboard"
+    return 0
+  fi
+  return 0
 }
 
 log(){ printf '%s\n' "$*"; }
@@ -43,7 +56,7 @@ Commands:
   clone <name>               从黄金镜像秒建新实例（机器全新 MAC，跳过安装）
   master                     查看黄金镜像信息
   list                       List instances
-  launch <name> [--clean] [--keep-alive] [--nat|--bridge|--lan] [--user <user[:password]>] [--password <password>]
+  launch <name> [--clean] [--keep-alive] [--nat|--bridge|--lan] [--grab|--no-grab] [--user <user[:password]>] [--password <password>]
                              启动并 RDP 登录；--user 可写成 user:password，单给 user 时交互式输入密码
                              也支持位置参数：launch <name> [user[:password]] 或 launch <name> [user]
   add-user <instance> <user>[:password] [--password <password>] [--admin] [--as <admin[:password]>]
@@ -695,6 +708,8 @@ cmd_launch() {
       --bridge) mode_override="bridge"; shift ;;
       --lan) mode_override="lan"; shift ;;
       --nat) mode_override="nat"; shift ;;
+      --grab|--grab-keyboard) WINVM_GRAB=1; shift ;;
+      --no-grab|--no-grab-keyboard) WINVM_GRAB=0; shift ;;
       --user=*)
         cli_user="${1#--user=}"
         if [[ $cli_user == *:* ]]; then cli_pass="${cli_user#*:}"; cli_user="${cli_user%%:*}"; cli_pass_set=true; fi
@@ -828,7 +843,7 @@ cmd_launch() {
       [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
       export KRB5_CONFIG="$KRB5_CONF"
       # shellcheck disable=SC2046
-      sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:"$ctr_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args) || true
+      sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:"$ctr_ip":3389 $(winvm_grab_args) /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args) || true
       if ! $keepalive; then
         docker compose -f "$d/compose.yml" down
         lan_rules_remove "$name"
@@ -932,7 +947,7 @@ cmd_launch() {
       [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
       export KRB5_CONFIG="$KRB5_CONF"
       # shellcheck disable=SC2046
-      sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:"$guest_ip":3389 -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
+      sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:"$guest_ip":3389 $(winvm_grab_args) /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
       if ! $keepalive; then
         docker compose -f "$d/compose.yml" down
       fi
@@ -951,7 +966,7 @@ cmd_launch() {
     [[ -f $KRB5_CONF ]] || printf '[libdefaults]\n  dns_lookup_kdc = false\n  dns_lookup_realm = false\n' >"$KRB5_CONF"
     export KRB5_CONFIG="$KRB5_CONF"
     # shellcheck disable=SC2046
-    sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:127.0.0.1:$RDP_PORT -grab-keyboard /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
+    sdl-freerdp3 /u:"$USER" /p:"$PASS" /v:127.0.0.1:$RDP_PORT $(winvm_grab_args) /sound /microphone /clipboard /cert:ignore /title:"Windows VM $name" /dynamic-resolution /gfx:AVC444 $(winvm_rdp_heartbeat_args)
     if ! $keepalive; then
       docker compose -f "$d/compose.yml" down
     fi
@@ -1095,6 +1110,108 @@ winvm_meta_set_disk() {
   fi
 }
 
+# —— 尾部 Recovery 自动移除 + C 盘离线扩容（raw 镜像，宿主机侧免进 Windows） ——
+winvm_gpt_dump_raw() {
+  local img="$1"
+  sfdisk -d "$img" 2>/dev/null
+}
+
+winvm_fix_raw_tail() {
+  # $1 = raw 镜像路径；返回 0=已处理且成功 1=检测到但处理失败 2=无需处理/工具缺失/非适用
+  local img="$1"
+  command -v sfdisk >/dev/null 2>&1 || return 2
+  command -v losetup >/dev/null 2>&1 || return 2
+  winvm_img_is_qcow2 "$img" && return 2
+  local dump
+  dump=$(sfdisk -d "$img" 2>/dev/null) || return 2
+  # 解析最后两个有效分区行（仅靠 type= 过滤，避免路径中正则转义问题）
+  local lines last_line prev_line last_num last_type prev_num prev_type
+  lines=$(grep -E "type=" <<<"$dump" || true)
+  [[ -n $lines ]] || return 2
+  last_line=$(tail -n1 <<<"$lines")
+  prev_line=$(tail -n2 <<<"$lines" | head -n1)
+  [[ -n $last_line && -n $prev_line ]] || return 2
+  # 提取分区号与 type GUID（大小写不敏感）
+  last_num=$(sed -E 's/.*[^0-9]([0-9]+)[^0-9]*:.*/\1/' <<<"$last_line" 2>/dev/null || true)
+  last_type=$(grep -oiE "type=[A-Fa-f0-9-]+" <<<"$last_line" | head -n1 | cut -d= -f2 | tr 'a-z' 'A-Z' || true)
+  prev_num=$(sed -E 's/.*[^0-9]([0-9]+)[^0-9]*:.*/\1/' <<<"$prev_line" 2>/dev/null || true)
+  prev_type=$(grep -oiE "type=[A-Fa-f0-9-]+" <<<"$prev_line" | head -n1 | cut -d= -f2 | tr 'a-z' 'A-Z' || true)
+  # 仅当尾部为 Recovery (DE94BBA4-06D1-4D40-A16A-BFD50179D6AC 或 MBR 27) 且前一为 Basic Data (EBD0A0A2-...) 时处理
+  local is_recovery=0 is_c=0
+  if [[ $last_type == "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC" || $last_type == "27" ]]; then is_recovery=1; fi
+  # 兼容小写 guid 已转大写；27 为 MBR 类型（部分镜像仍用）
+  if [[ $last_type == "2700"* ]]; then is_recovery=1; fi
+  if [[ $prev_type == "EBD0A0A2-B8E5-4433-87C0-68B6B72699C7" || $prev_type == "07" || $prev_type == "0700" ]]; then is_c=1; fi
+  if (( is_recovery == 0 || is_c == 0 )); then return 2; fi
+  # 进一步确认：尾部分区大小 16M-5G 视为 Recovery，避免误删大數據盘（784M≈1607680 sectors）
+  local last_size
+  last_size=$(grep -oiE "size=[ ]*[0-9]+" <<<"$last_line" | grep -oiE "[0-9]+" | head -n1 || true)
+  if [[ $last_size =~ ^[0-9]+$ ]]; then
+    # size 为 sectors (512B)，16M≈32768，5G≈10485760
+    if (( last_size < 30000 || last_size > 11000000 )); then return 2; fi
+  fi
+  log "  检测到尾部 Recovery 分区 (p$last_num, type $last_type) 阻挡 C: (p$prev_num)，尝试宿主机侧离线移除并扩容..."
+  # 1) 删除尾部 Recovery（直接对镜像文件操作，无需 losetup/sudo）
+  if ! sfdisk --delete "$img" "$last_num" >/dev/null 2>&1; then
+    # 回退尝试 sudo（极少数系统对文件操作也需权限）
+    if ! sudo sfdisk --delete "$img" "$last_num" >/dev/null 2>&1; then
+      err "  sfdisk --delete p$last_num 失败"
+      return 1
+    fi
+  fi
+  # 2) 扩 C 分区到剩余全部空间（撑满镜像）
+  local _need_sudo=""
+  if ! printf ', +\n' | sfdisk -N "$prev_num" --no-reread "$img" >/dev/null 2>&1; then
+    if ! printf ', +\n' | sfdisk -N "$prev_num" "$img" >/dev/null 2>&1; then
+      # 尝试 sudo
+      if ! printf ', +\n' | sudo sfdisk -N "$prev_num" --no-reread "$img" >/dev/null 2>&1; then
+        if ! printf ', +\n' | sudo sfdisk -N "$prev_num" "$img" >/dev/null 2>&1; then
+          err "  sfdisk 扩容 p$prev_num 失败"
+          return 1
+        else
+          _need_sudo=1
+        fi
+      fi
+    fi
+  fi
+  # GPT 已改写，PMBR 错位会自动修正
+  # 3) 扩 NTFS 文件系统（若有 ntfsresize，需 losetup）
+  if command -v ntfsresize >/dev/null 2>&1 && command -v losetup >/dev/null 2>&1; then
+    local loop part_dev
+    # losetup 需 sudo，失败则跳过文件系统扩容（Windows 内仍可 extend）
+    if loop=$(sudo losetup -f --show -P "$img" 2>&1) && [[ -n $loop ]]; then
+      local i=0
+      while (( i < 10 )) && [[ ! -b ${loop}p${prev_num} ]]; do sleep 0.2; i=$((i+1)); done
+      part_dev="${loop}p${prev_num}"
+      [[ -b $part_dev ]] || part_dev="${loop}${prev_num}"
+      if [[ -b $part_dev ]]; then
+        log "  正在扩容 NTFS 文件系统 ($part_dev)..."
+        if sudo ntfsresize -f -f "$part_dev" >/dev/null 2>&1; then
+          log "  NTFS 已在线扩容完成"
+        else
+          log "  警告: ntfsresize 失败（可能是脏/休眠态），分区已扩，首次进 Windows 后执行 extend 即可"
+        fi
+      else
+        log "  警告: 未找到分区设备 $part_dev，跳过 ntfsresize，Windows 内仍需 extend"
+      fi
+      sudo partprobe "$loop" 2>/dev/null || true
+      sudo losetup -d "$loop" 2>/dev/null || true
+    else
+      log "  提示: losetup 失败 ($loop)，分区已扩，文件系统可在 Windows 内 extend"
+    fi
+  else
+    if ! command -v ntfsresize >/dev/null 2>&1; then
+      log "  提示: 未安装 ntfsresize (ntfsprogs)，分区已扩，首次进 Windows 后执行 extend 即可；安装后可离线一键完成"
+      log "    sudo pacman -S ntfsprogs  # Arch"
+      log "    sudo apt install ntfs-3g  # Debian/Ubuntu"
+    else
+      log "  分区已扩，跳过文件系统离线扩容，Windows 内 extend 即可"
+    fi
+  fi
+  log "  尾部分区已移除，C: 已扩至镜像末尾（WinRE 已移除，如需恢复可在 Windows 内 reagentc /enable）"
+  return 0
+}
+
 cmd_resize() {
   local name="${1:-}" size_arg="${2:-}"
   [[ -n $name && -n $size_arg ]] ||
@@ -1182,10 +1299,30 @@ cmd_resize() {
   winvm_meta_set_disk "$name" "$new_size"
   write_compose "$name"
 
-  log "磁盘镜像已扩容为 $new_size（meta/compose 已同步）。"
-  log "还需在 Windows 内扩展分区（宿主机侧无法代替）："
-  log "  diskpart → list volume → select volume C → extend"
-  log "  或 diskmgmt.msc → 右键 C 盘 → 扩展卷"
+  # 宿主机侧尝试自动移除尾部 Recovery 并离线扩容（仅 raw，qcow2/缺工具则退化为提示）
+  local _fix_rc=2
+  if winvm_img_is_qcow2 "$img"; then
+    log "磁盘镜像已扩容为 $new_size（meta/compose 已同步）。"
+    log "qcow2 镜像暂不支持宿主机侧自动移除 Recovery，请进 Windows 内执行："
+    log "  PowerShell(管理员): reagentc /disable; Remove-Partition -DiskNumber 0 -PartitionNumber 4 -Confirm:\$false; Resize-Partition -DiskNumber 0 -PartitionNumber 3 -Size (Get-PartitionSupportedSize -DiskNumber 0 -PartitionNumber 3).SizeMax; reagentc /enable"
+  else
+    winvm_fix_raw_tail "$img" && _fix_rc=0 || _fix_rc=$?
+    if (( _fix_rc == 0 )); then
+      log "磁盘镜像已扩容为 $new_size（meta/compose 已同步，尾部 Recovery 已自动移除，C: 已离线扩容）。"
+      log "直接执行：winvm launch $name  （无需再进 diskpart）"
+    elif (( _fix_rc == 2 )); then
+      log "磁盘镜像已扩容为 $new_size（meta/compose 已同步）。"
+      log "还需在 Windows 内扩展分区（未检测到可自动移除的尾部 Recovery，或镜像无需处理）："
+      log "  diskpart → list volume → select volume C → extend"
+      log "  或 diskmgmt.msc → 右键 C 盘 → 扩展卷"
+      log "  PowerShell 一键: reagentc /disable; Remove-Partition -DiskNumber 0 -PartitionNumber 4 -Confirm:\$false; Resize-Partition -DiskNumber 0 -PartitionNumber 3 -Size (Get-PartitionSupportedSize -DiskNumber 0 -PartitionNumber 3).SizeMax; reagentc /enable"
+    else
+      log "磁盘镜像已扩容为 $new_size（meta/compose 已同步），但尾部分区离线处理失败。"
+      log "请进 Windows 管理员 PowerShell 执行："
+      log "  reagentc /disable; Remove-Partition -DiskNumber 0 -PartitionNumber 4 -Confirm:\$false; Resize-Partition -DiskNumber 0 -PartitionNumber 3 -Size (Get-PartitionSupportedSize -DiskNumber 0 -PartitionNumber 3).SizeMax; reagentc /enable"
+      log "  或 diskpart: list partition → select partition <Recovery 784MB> → delete partition override → select partition <C> → extend"
+    fi
+  fi
   log "完成后：winvm launch $name"
   log "注意：黄金镜像不受影响；如需之后克隆的实例也更大，扩容后重新 winvm snapshot $name"
 }
