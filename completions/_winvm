@@ -78,10 +78,10 @@ _winvm() {
                         '--nat[覆盖为nat模式]' \
                         '--bridge[覆盖为bridge模式]' \
                         '--lan[覆盖为lan模式]' \
-                        '--user=[用户名[:密码]]' \
-                        '-u[用户名]' \
-                        '--password=[密码]' \
-                        '-p[密码]' \
+                        '--user=-[用户名]:user:' \
+                        '-u[用户名]:user:' \
+                        '--password=-[密码]:password:' \
+                        '-p[密码]:password:' \
                         '*:user:'
                     ;;
                 add-user|user-add)
@@ -89,11 +89,11 @@ _winvm() {
                         '1:instance:($(_winvm_instances))' \
                         '2:user:' \
                         '--admin[加入Administrators]' \
-                        '--as=[管理员]:' \
-                        '-A[管理员]:' \
-                        '--as-pass=[管理员密码]' \
-                        '--password=[新用户密码]' \
-                        '-p[新用户密码]'
+                        '--as=-[管理员]:admin:' \
+                        '-A[管理员]:admin:' \
+                        '--as-pass=-[管理员密码]:password:' \
+                        '--password=-[新用户密码]:password:' \
+                        '-p[新用户密码]:password:'
                     ;;
                 set-mode)
                     _arguments \
