@@ -22,9 +22,24 @@ winvm launch win2
 winvm launch win2 --clean
 winvm list
 winvm stop win2
+winvm resize win2 96G        # 扩容数据盘（需先停机；+32G 也可）
 winvm remove win2
 winvm rules                  # 重启/换租约后恢复所有 lan 实例的转发规则
 ```
+
+## 扩容数据盘
+
+`DISK_SIZE` 只在**首次创建磁盘**时直接生效；已有实例用 `resize`，只增不减：
+
+```
+winvm stop win1
+winvm resize win1 96G        # 绝对值；也可 winvm resize win1 +32G
+winvm launch win1
+```
+
+- 宿主机侧只放大 `storage/data.img` 并同步 `meta.env` / `compose.yml`；**Windows 里的分区还要手动扩**：`diskpart → list volume → select volume C → extend`，或“磁盘管理 → 扩展卷”
+- 默认预分配，扩容会真实占用宿主机空间（请先确认磁盘余量）；镜像本身是 raw，qcow2 需装 `qemu-img`
+- 黄金镜像不会跟着变大；希望以后克隆也更大，扩容后重新 `winvm snapshot <实例>`
 
 ## 黄金镜像（不再重复下载安装 Windows）
 
@@ -41,7 +56,7 @@ winvm master             # 查看母版来源/大小
 - 磁盘用 `cp --reflink=auto`：btrfs 上克隆与母版共享 extents，写出差异前几乎零额外占用
 - 克隆机沿用母版的磁盘内容：**SID、计算机名、已装软件、Windows 激活状态相同**——网段内主机名重复，需要时进系统里改
 - 母版可随时用 `winvm snapshot <实例>` 更新（覆盖旧母版）
-- `DISK_SIZE` 对克隆无效（dockurr 只对新建磁盘生效）
+- `DISK_SIZE` 只对新建磁盘直接生效；克隆/已安装实例要扩容用 `winvm resize <name> <size>`（见上文）
 
 ## 网络模式
 

@@ -160,6 +160,7 @@ winvm master                     # 查看母版
 winvm list / status / stop / remove
 winvm rules                      # 宿主机重启或 docker 重启后恢复转发规则
 winvm set-mode myvm lan          # 切换模式（重写 compose）
+winvm resize myvm 96G            # 扩容数据盘（先 stop；只增不减；之后在 Windows 内扩展分区）
 ```
 
 ### 5.2 访问 Windows
